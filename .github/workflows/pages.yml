@@ -1,0 +1,134 @@
+# Build, verify and publish FILMYVERSE to GitHub Pages (gh-pages branch).
+# Demo artwork is generated here when public/assets/manifest.json is not committed;
+# once approved assets are committed, they are used as-is.
+name: Build, test and deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pages: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install, generate assets, validate, typecheck, lint, unit test, build
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+            if [ ! -f public/assets/manifest.json ]; then npm run assets:build; fi
+            npm run assets:validate
+            npm run typecheck
+            npm run lint
+            npm test
+            npm run build
+            touch dist/.nojekyll
+          } 2>&1 | tee ci.log
+      - name: Commit generated lockfile (first run only)
+        run: |
+          if [ -n "$(git status --porcelain package-lock.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package-lock.json
+            git commit -m "Add package-lock.json generated in CI"
+            git push origin HEAD:main
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-lock
+          path: package-lock.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: dist
+          include-hidden-files: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-assets
+          path: public/assets
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { echo "Build job failed for ${GITHUB_SHA} — ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; echo '```'; tail -c 50000 ci.log 2>/dev/null; echo '```'; } > body.md
+          gh issue create --title "CI build failed (${GITHUB_SHA::7})" --body-file body.md
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+      - name: Publish to gh-pages branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd site
+          git init -q -b gh-pages
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Deploy ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+      - name: Enable Pages from gh-pages (first run only; may need a one-time manual toggle)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+            echo "Pages already enabled"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pages" -f build_type=legacy -f 'source[branch]=gh-pages' -f 'source[path]=/' \
+              || echo "::warning::Could not enable Pages automatically. Enable it once in Settings > Pages > Branch: gh-pages / root."
+          fi
+
+  e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/download-artifact@v4
+        with:
+          name: public-assets
+          path: public/assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-lock
+          path: .
+      - name: Browser tests (Chrome, fake camera, production headers)
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            npm ci
+            node scripts/make-fixtures.mjs
+            google-chrome --version
+            npx playwright test
+          } 2>&1 | tee e2e.log
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { echo "E2E tests failed for ${GITHUB_SHA} — ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; echo; echo '```'; tail -c 50000 e2e.log 2>/dev/null; echo '```'; } > body.md
+          gh issue create --title "E2E tests failed (${GITHUB_SHA::7})" --body-file body.md
